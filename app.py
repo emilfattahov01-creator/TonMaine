@@ -1,4 +1,4 @@
-import os, json, time, math, hmac, hashlib, secrets, threading, random
+import os, json, time, math, hmac, hashlib, secrets, threading, random, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, date
 from urllib.parse import parse_qsl
 from fastapi import FastAPI, HTTPException, Request, Header
@@ -10,6 +10,9 @@ BASE=os.path.dirname(__file__); DB=os.getenv('DB_PATH', os.path.join(BASE,'users
 BOT_TOKEN=os.getenv('BOT_TOKEN','')
 ADMIN_USERNAME=os.getenv('ADMIN_USERNAME','dwuzp').lower()
 START_BALANCE=1.0; LOCK=threading.RLock()
+SUPABASE_URL=os.getenv('SUPABASE_URL','').rstrip('/')
+SUPABASE_KEY=os.getenv('SUPABASE_KEY','')
+SUPABASE_TABLE=os.getenv('SUPABASE_TABLE','tonmaine_users')
 GPUS={"gtx":("🟢 GTX",1,1),"rtx":("🔵 RTX",5,5.5),"pro":("🟣 PRO",20,23),"asic":("🟡 ASIC",100,120),"quantum":("🔴 QUANTUM",500,620),"fusion":("⚪ FUSION",2500,3200),"nebula":("🟤 NEBULA",10000,13400),"galaxy":("🌌 GALAXY",50000,70000)}
 DEFAULT_CFG={"daily_bonus":.1,"income_day":.5,"upgrade_price":4.,"pay_fee":.05,"work_reward":.03,"work_cd_hours":4,"ref_bonus":.2,"boost_price":2.,"shield_price":1.,"vip_price":5.,"auto_price":50.,"ticket_price":.5,"clan_price":10.,"pay_limit":100.,"sell_shield":.5,"oc_price":20.}
 
@@ -21,6 +24,55 @@ def load_db():
     for k,v in {'cfg':{},'promos':{},'clans':{},'market':{},'season':{'n':1},'season_titles':{},'lottery':{},'panel':{}}.items(): d.setdefault(k,v)
     return d
 DATA=load_db(); USERS=DATA['users']
+
+# Supabase — общая база с Telegram-ботом. Ключ хранится только в переменных Render.
+def supabase_request(method, params=None, payload=None):
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise HTTPException(503, 'На Render не настроены SUPABASE_URL и SUPABASE_KEY')
+    query = ('?' + urllib.parse.urlencode(params or {})) if params else ''
+    url = f"{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}{query}"
+    body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(url, data=body, method=method, headers={
+        'apikey': SUPABASE_KEY,
+        'Authorization': f'Bearer {SUPABASE_KEY}',
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates,return=representation'
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            raw = response.read().decode('utf-8')
+            return json.loads(raw) if raw else []
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode('utf-8', errors='replace')[:500]
+        raise HTTPException(502, f'Ошибка Supabase ({e.code}): {detail}')
+    except Exception as e:
+        raise HTTPException(502, f'Не удалось подключиться к Supabase: {str(e)[:200]}')
+
+def supabase_load_user(uid):
+    rows = supabase_request('GET', {'select':'telegram_id,user_data', 'telegram_id':f'eq.{uid}', 'limit':'1'})
+    if not rows:
+        return None
+    data = rows[0].get('user_data')
+    return data if isinstance(data, dict) else None
+
+def supabase_save_user(uid, user):
+    supabase_request('POST', {'on_conflict':'telegram_id'}, [{
+        'telegram_id': str(uid),
+        'user_data': user
+    }])
+
+def load_current_user(tg):
+    uid = str(tg['id'])
+    remote = supabase_load_user(uid)
+    if remote is not None:
+        USERS[uid] = remote
+    u = user_defaults(uid, tg.get('first_name'), tg.get('username'))
+    return u
+
+def persist_current_user(u):
+    # Локальная копия — резерв; основное сохранение — Supabase.
+    supabase_save_user(u['id'], u)
+    save()
 def save():
     with LOCK:
         tmp=DB+'.tmp'
@@ -59,17 +111,27 @@ def validate_init_data(raw):
     secret=hmac.new(b'WebAppData',BOT_TOKEN.encode(),hashlib.sha256).digest()
     ours=hmac.new(secret,check.encode(),hashlib.sha256).hexdigest()
     if not hmac.compare_digest(ours,their): raise HTTPException(401,'Проверка Telegram не пройдена')
-    if time.time()-int(pairs.get('auth_date','0'))>86400: raise HTTPException(401,'Сессия Telegram устарела')
-    return json.loads(pairs['user'])
+    try:
+        auth_date = int(pairs.get('auth_date','0'))
+        tg_user = json.loads(pairs['user'])
+    except Exception:
+        raise HTTPException(401,'Некорректные данные авторизации Telegram')
+    if auth_date <= 0 or time.time()-auth_date > 86400 or auth_date-time.time() > 60:
+        raise HTTPException(401,'Сессия Telegram устарела')
+    if not isinstance(tg_user, dict) or not tg_user.get('id'):
+        raise HTTPException(401,'Не найден Telegram ID')
+    return tg_user
 app=FastAPI(title='TonMaine Mini App')
 app.mount('/static',StaticFiles(directory=os.path.join(BASE,'static')),name='static')
 @app.get('/')
 def home(): return FileResponse(os.path.join(BASE,'static','index.html'))
 @app.get('/api/me')
 async def me(x_telegram_init_data:str=Header(default='')):
-    tg=validate_init_data(x_telegram_init_data); u=user_defaults(tg['id'],tg.get('first_name'),tg.get('username'))
+    tg = validate_init_data(x_telegram_init_data)
+    u = load_current_user(tg)
     if u.get('banned'): raise HTTPException(403,'Аккаунт ограничен')
-    save(); return snapshot(u)
+    persist_current_user(u)
+    return snapshot(u)
 def snapshot(u):
     return {'id':u['id'],'name':u['name'],'username':u.get('username',''),'balance':round(u['balance'],6),'pending':round(pending(u),6),'income_day':round(income(u),6),'level':u.get('level',0),'cards':u.get('gpus',{}),'streak':u.get('streak',0),'keys':u.get('keys',0),'shield':u.get('shield',0),'vip':u.get('vip',False),'auto':u.get('auto',False),'xp':u.get('xp',0),'rank':rank(u),'clan':u.get('clan',''),'earned':u.get('earned',0),'history':u.get('hist',[])[-10:],'admin':bool(u.get('admin')),'oc':u.get('oc',0),'games':u.get('games',0),'level':u.get('level',0)}
 def rank(u):
@@ -78,7 +140,8 @@ def rank(u):
 class Action(BaseModel): action:str; data:dict={}
 @app.post('/api/action')
 async def action(body:Action,x_telegram_init_data:str=Header(default='')):
-    tg=validate_init_data(x_telegram_init_data); u=user_defaults(tg['id'],tg.get('first_name'),tg.get('username'))
+    tg = validate_init_data(x_telegram_init_data)
+    u = load_current_user(tg)
     if u.get('banned'): raise HTTPException(403,'Аккаунт ограничен')
     a,d=body.action,body.data; msg='Готово'
     with LOCK:
@@ -147,14 +210,24 @@ async def action(body:Action,x_telegram_init_data:str=Header(default='')):
         elif a=='admin_give':
             if not u.get('admin'): raise HTTPException(403,'Нет доступа')
             target=str(d.get('id','')); amount=float(d.get('amount',0))
-            if amount<=0 or amount>1000000 or target not in USERS: raise HTTPException(400,'Проверьте ID и сумму')
-            USERS[target]['balance']=round(float(USERS[target].get('balance',0))+amount,8); msg='Баланс игрока пополнен'
+            if amount<=0 or amount>1000000: raise HTTPException(400,'Проверьте ID и сумму')
+            target_user = supabase_load_user(target)
+            if target_user is None:
+                target_user = USERS.get(target)
+            if not isinstance(target_user, dict): raise HTTPException(400,'Игрок не найден')
+            target_user['balance']=round(float(target_user.get('balance',0))+amount,8)
+            USERS[target]=target_user
+            supabase_save_user(target, target_user)
+            msg='Баланс игрока пополнен'
         elif a=='market': msg='Маркет доступен через список предложений; торговые операции требуют отдельной проверки владельца предмета.'
         else: raise HTTPException(400,'Неизвестное действие')
-        save()
+        persist_current_user(u)
     return {'message':msg,'user':snapshot(u),'extra':{'tasks':u.get('tasks',{}),'achievements':u.get('ach',[]),'clans':DATA.get('clans',{}),'market':DATA.get('market',{})}}
 @app.get('/api/data')
 async def data(x_telegram_init_data:str=Header(default='')):
-    tg=validate_init_data(x_telegram_init_data); u=user_defaults(tg['id'],tg.get('first_name'),tg.get('username')); save()
+    tg = validate_init_data(x_telegram_init_data)
+    u = load_current_user(tg)
+    if u.get('banned'): raise HTTPException(403,'Аккаунт ограничен')
+    persist_current_user(u)
     top=sorted([{'name':x.get('name','Игрок'),'earned':x.get('earned',0),'rank':rank(x)} for x in USERS.values()],key=lambda x:x['earned'],reverse=True)[:20]
     return {'user':snapshot(u),'top':top,'gpus':{k:{'name':v[0],'price':price(k),'income':cfg('income_day')*v[2]} for k,v in GPUS.items()},'cases':{'bronze':.1,'silver':.5,'gold':2},'shop':{'boost':cfg('boost_price'),'shield':cfg('shield_price'),'vip':cfg('vip_price'),'auto':cfg('auto_price'),'clan':cfg('clan_price')},'tasks':{'daily':['Собрать майнинг','Выполнить работу','Сыграть 5 мини-игр','Открыть 2 кейса'],'weekly':['Собрать майнинг 7 раз','Сыграть 50 мини-игр','Открыть 10 кейсов']},'achievements':['Первая победа','10 побед','50 игр','Майнер 5 уровня','100 💎','Пригласить друга'],'clans':DATA.get('clans',{}),'market':DATA.get('market',{})}
