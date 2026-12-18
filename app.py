@@ -442,7 +442,7 @@ async def action(body:Action,x_telegram_init_data:str=Header(default='')):
         elif a=='market': msg='Маркет доступен через список предложений; торговые операции требуют отдельной проверки владельца предмета.'
         else: raise HTTPException(400,'Неизвестное действие')
         persist_current_user(u)
-    return {'message':msg,'user':snapshot(u),'extra':{'tasks':u.get('tasks',{}),'achievements':u.get('ach',[]),'clans':DATA.get('clans',{}),'market':DATA.get('market',{}),'lottery':DATA.get('lottery',{}),'raid':DATA.get('raid'),'tour':DATA.get('tour'),'event':DATA.get('event'),'season':DATA.get('season',{}),'season_titles':DATA.get('season_titles',{}),'promos_count':len(DATA.get('promos',{})),'work':extra.get('work')}}
+    return {'message':msg,'user':snapshot(u),'extra':{'tasks':u.get('tasks',{}),'achievements':u.get('ach',[]),'clans':DATA.get('clans',{}),'market':DATA.get('market',{}),'lottery':DATA.get('lottery',{}),'raid':DATA.get('raid'),'tour':DATA.get('tour'),'event':DATA.get('event'),'season':DATA.get('season',{}),'season_titles':DATA.get('season_titles',{}),'promos_count':len(DATA.get('promos',{})),'work':extra.get('work'),'quiz':extra.get('quiz'),'mission':extra.get('mission')}}
 @app.post('/api/deposit/stars')
 async def create_stars_invoice(body:Action,x_telegram_init_data:str=Header(default='')):
     tg=validate_init_data(x_telegram_init_data); u=load_current_user(tg)
