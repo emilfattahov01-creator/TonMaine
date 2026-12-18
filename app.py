@@ -122,6 +122,13 @@ def validate_init_data(raw):
         raise HTTPException(401,'Не найден Telegram ID')
     return tg_user
 app=FastAPI(title='TonMaine Mini App')
+@app.get('/tonconnect-manifest.json')
+async def tonconnect_manifest():
+    public_url=os.getenv('PUBLIC_URL','').rstrip('/')
+    if not public_url:
+        raise HTTPException(503,'Добавьте PUBLIC_URL в Render Environment Variables (адрес Web Service)')
+    return {'url':public_url,'name':'TonMaine','iconUrl':public_url+'/static/tonmaine-icon.svg'}
+
 app.mount('/static',StaticFiles(directory=os.path.join(BASE,'static')),name='static')
 @app.get('/')
 def home(): return FileResponse(os.path.join(BASE,'static','index.html'))
