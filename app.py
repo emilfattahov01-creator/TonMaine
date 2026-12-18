@@ -8,6 +8,8 @@ from pydantic import BaseModel
 
 BASE=os.path.dirname(__file__); DB=os.getenv('DB_PATH', os.path.join(BASE,'users_gram.json'))
 BOT_TOKEN=os.getenv('BOT_TOKEN','')
+TELEGRAM_WEBHOOK_SECRET=os.getenv('TELEGRAM_WEBHOOK_SECRET','')
+TON_TESTNET_DEPOSIT_ADDRESS=os.getenv('TON_TESTNET_DEPOSIT_ADDRESS','').strip()
 ADMIN_USERNAME=os.getenv('ADMIN_USERNAME','dwuzp').lower()
 START_BALANCE=1.0; LOCK=threading.RLock()
 SUPABASE_URL=os.getenv('SUPABASE_URL','').rstrip('/')
@@ -321,6 +323,78 @@ async def action(body:Action,x_telegram_init_data:str=Header(default='')):
             cost=cfg('oc_price')*(2**u.get('oc',0)); collect(u); spend(cost); u['oc']=u.get('oc',0)+1; log(u,'🔧 Разгон майнинга'); msg=f"Разгон {u['oc']}/10"
         elif a=='ticket':
             raise HTTPException(403,'Покупка лотерейных билетов отключена в Mini App')
+        elif a=='mission_start':
+            import secrets
+            mission_bank=[
+              {'id':'m7','reward':7,'q':'Сколько будет 9 × 7?','opts':['56','63','72','79'],'ans':1,'level':'Лёгкое'},
+              {'id':'m15','reward':15,'q':'Какая планета имеет кольца, наиболее заметные с Земли?','opts':['Марс','Сатурн','Меркурий','Венера'],'ans':1,'level':'Лёгкое'},
+              {'id':'m30','reward':30,'q':'Какое число простое?','opts':['21','27','29','33'],'ans':2,'level':'Среднее'},
+              {'id':'m75','reward':75,'q':'Сколько градусов в сумме углов треугольника на плоскости?','opts':['90°','180°','270°','360°'],'ans':1,'level':'Среднее'},
+              {'id':'m150','reward':150,'q':'Какой протокол обычно используется для защищённого веб-соединения?','opts':['FTP','HTTP','HTTPS','SMTP'],'ans':2,'level':'Сложное'},
+              {'id':'m300','reward':300,'q':'Чему равна двоичная запись числа 13?','opts':['1011','1101','1110','1001'],'ans':1,'level':'Сложное'},
+              {'id':'m500','reward':500,'q':'Какое из этих чисел делится на 7 без остатка?','opts':['437','441','445','451'],'ans':1,'level':'Эпическое'},
+              {'id':'m1000','reward':1000,'q':'Если 3 машины делают 3 детали за 3 минуты, за сколько минут 100 машин сделают 100 деталей при одинаковой скорости?','opts':['1 минуту','3 минуты','33 минуты','100 минут'],'ans':1,'level':'Легендарное'}
+            ]
+            day=time.strftime('%Y-%m-%d',time.gmtime())
+            done=u.setdefault('missions_done',{})
+            if done.get(day,[]):
+                available=[m for m in mission_bank if m['id'] not in done[day]]
+            else: available=mission_bank
+            if not available: raise HTTPException(400,'Все задания на сегодня выполнены. Возвращайтесь завтра!')
+            # Не выдаём уже выполненные задания повторно в этот день.
+            m=random.choice(available)
+            u['mission_active']={'id':m['id'],'reward':m['reward'],'q':m['q'],'options':m['opts'],'correct':m['ans'],'created':time.time(),'nonce':secrets.token_hex(12),'level':m['level']}
+            extra['mission']={'question':m['q'],'options':m['opts'],'nonce':u['mission_active']['nonce'],'reward':m['reward'],'level':m['level']}
+            msg=f"Задание {m['level'].lower()} сложности. Награда: {m['reward']} TMA💎"
+        elif a=='mission_answer':
+            m=u.get('mission_active')
+            if not m or time.time()-float(m.get('created',0))>600:
+                u.pop('mission_active',None); raise HTTPException(400,'Задание устарело. Начните заново.')
+            if not secrets.compare_digest(str(d.get('nonce','')),str(m.get('nonce',''))): raise HTTPException(400,'Неверный запрос. Начните заново.')
+            try: answer=int(d.get('answer',-1))
+            except Exception: answer=-1
+            u.pop('mission_active',None)
+            if answer==int(m['correct']):
+                day=time.strftime('%Y-%m-%d',time.gmtime()); done=u.setdefault('missions_done',{}); done.setdefault(day,[])
+                if m['id'] in done[day]: raise HTTPException(400,'Это задание уже выполнено сегодня')
+                done[day].append(m['id']); reward=float(m['reward'])
+                u['balance']=round(bal()+reward,8); u['earned']=float(u.get('earned',0))+reward
+                add_xp(u,10 if reward>=300 else 3); log(u,f"🎯 Задание {m['level']}: +{reward:g} TMA💎")
+                msg=f"Верно! +{reward:g} TMA💎"
+            else:
+                add_xp(u,1); msg='Неверный ответ. Баланс не изменился. Попробуйте другое задание.'
+        elif a=='quiz_start':
+            import secrets
+            bank={
+              'general': [('Какая планета известна как Красная планета?',['Марс','Венера','Юпитер','Меркурий'],0),('Сколько будет 12 × 8?',['86','96','108','ંત'],1),('Какой океан самый большой?',['Атлантический','Индийский','Тихий','Северный Ледовитый'],2)],
+              'geography': [('Столица Японии?',['Пекин','Токио','Сеул','Бангкок'],1),('На каком материке находится Египет?',['Африка','Европа','Австралия','Южная Америка'],0),('Какая страна похожа на сапог на карте?',['Греция','Италия','Норвегия','Чили'],1)],
+              'roblox': [('Как называется платформа с пользовательскими играми?',['Roblox','Steam','Unity Store','Twitch'],0),('Что такое obby в Roblox?',['Обби-полоса препятствий','Валюта','Аватар','Чат'],0),('Как называется валюта Roblox?',['V-Bucks','Robux','Minecoins','Stars'],1)],
+              'it': [('Что означает HTML?',['Язык разметки','Антивирус','База данных','Процессор'],0),('Что хранит переменная в программе?',['Значение','Только картинки','Интернет','Питание'],0),('Какой тип данных обычно хранит true/false?',['String','Boolean','Float','Array'],1)],
+              'space': [('Какая звезда ближе всего к Земле?',['Сириус','Солнце','Полярная','Вега'],1),('Сколько планет в Солнечной системе?',['7','8','9','10'],1),('Как называется наша галактика?',['Андромеда','Млечный Путь','Сомбреро','Орион'],1)],
+              'riddles': [('Что становится мокрее, пока сушит?',['Полотенце','Песок','Солнце','Мыло'],0),('У чего есть клавиши, но нет замков?',['Пианино','Дверь','Сейф','Замок'],0),('Что можно увидеть с закрытыми глазами?',['Сон','Книгу','Экран','Дорогу'],0)]
+            }
+            topic=str(d.get('topic','general'))
+            if topic not in bank: raise HTTPException(400,'Неизвестная категория')
+            q=random.choice(bank[topic]); u['quiz_active']={'topic':topic,'q':q[0],'options':q[1],'correct':q[2],'created':time.time(),'nonce':secrets.token_hex(8)}
+            msg='Вопрос готов'; extra['quiz']={'question':q[0],'options':q[1],'nonce':u['quiz_active']['nonce']}
+        elif a=='quiz_answer':
+            q=u.get('quiz_active')
+            if not q or time.time()-float(q.get('created',0))>300: u.pop('quiz_active',None); raise HTTPException(400,'Вопрос устарел. Начните заново.')
+            if str(d.get('nonce',''))!=q.get('nonce'): raise HTTPException(400,'Неверный запрос. Начните заново.')
+            try: answer=int(d.get('answer',-1))
+            except Exception: answer=-1
+            u.pop('quiz_active',None); u['games']=u.get('games',0)+1
+            day=time.strftime('%Y-%m-%d',time.gmtime()); earned=u.setdefault('quiz_earned',{})
+            if answer==int(q['correct']):
+                today=float(earned.get(day,0)); reward=0.01 if today<0.10 else 0.0
+                if reward:
+                    u['balance']=round(bal()+reward,8); earned[day]=round(today+reward,8); u['earned']=float(u.get('earned',0))+reward
+                    add_xp(u,2); log(u,f'🧠 Викторина +{reward:.2f} TMA')
+                    msg=f'Правильно! +{reward:.2f} TMA💎'
+                else:
+                    add_xp(u,1); msg='Правильно! Дневной лимит наград достигнут. +1 XP'
+            else:
+                add_xp(u,1); msg='Неверно. Баланс не изменился. Правильный ответ: '+str(q['options'][int(q['correct'])])
         elif a=='game':
             # Мини-игры без ставок и денежных проигрышей: только развлекательный результат.
             game=d.get('game','coin'); outcomes={'coin':['Орёл 🦅','Решка 🪙'],'dice':[f'Выпало {random.randint(1,6)} 🎲'],'rps':['Камень 🪨','Ножницы ✂️','Бумага 📄'],'slots':['🍒 🍋 🍇','💎 💎 ⭐','🍀 🍀 🍀'],'darts':['Попадание в центр 🎯','Попал в сектор 20','Попал в сектор 10'],'basket':['Точное попадание 🏀','Мяч коснулся кольца','Бросок мимо кольца'],'rocket':['Ракета поднялась на 120 м 🚀','Ракета поднялась на 80 м 🚀','Ракета завершила тестовый полёт'],'mines':['Безопасная клетка 💎','Безопасная клетка 🍀','Тренировочная клетка открыта'],'tower':['Этаж 3 достигнут 🗼','Этаж 2 достигнут 🗼','Этаж 1 достигнут 🗼'],'poker':['Пара ♠️','Две пары ♦️','Старшая карта ♥️']}
@@ -369,6 +443,87 @@ async def action(body:Action,x_telegram_init_data:str=Header(default='')):
         else: raise HTTPException(400,'Неизвестное действие')
         persist_current_user(u)
     return {'message':msg,'user':snapshot(u),'extra':{'tasks':u.get('tasks',{}),'achievements':u.get('ach',[]),'clans':DATA.get('clans',{}),'market':DATA.get('market',{}),'lottery':DATA.get('lottery',{}),'raid':DATA.get('raid'),'tour':DATA.get('tour'),'event':DATA.get('event'),'season':DATA.get('season',{}),'season_titles':DATA.get('season_titles',{}),'promos_count':len(DATA.get('promos',{})),'work':extra.get('work')}}
+@app.post('/api/deposit/stars')
+async def create_stars_invoice(body:Action,x_telegram_init_data:str=Header(default='')):
+    tg=validate_init_data(x_telegram_init_data); u=load_current_user(tg)
+    if u.get('banned'): raise HTTPException(403,'Аккаунт ограничен')
+    stars=int(body.data.get('stars',0))
+    if stars not in (5,10,25,50,100): raise HTTPException(400,'Выберите пакет 5, 10, 25, 50 или 100 Stars')
+    if not BOT_TOKEN: raise HTTPException(503,'На Render не задан BOT_TOKEN')
+    nonce=secrets.token_urlsafe(12); payload=f"tmstars:{u['id']}:{nonce}"
+    u.setdefault('star_invoices',{})[nonce]={'stars':stars,'created':time.time(),'status':'created'}
+    persist_current_user(u)
+    data={'title':f'TonMaine {stars} Stars','description':f'Пополнение баланса: {stars*1000} TMA💎','payload':payload,'currency':'XTR','prices':[{'label':f'{stars} Telegram Stars','amount':stars}],'provider_token':''}
+    req=urllib.request.Request(f'https://api.telegram.org/bot{BOT_TOKEN}/createInvoiceLink',data=json.dumps(data).encode(),headers={'Content-Type':'application/json'})
+    try:
+        with urllib.request.urlopen(req,timeout=20) as r: result=json.loads(r.read().decode())
+    except Exception as e: raise HTTPException(502,f'Не удалось создать счёт Stars: {str(e)[:160]}')
+    if not result.get('ok'): raise HTTPException(502,'Telegram не создал счёт Stars')
+    return {'invoice_url':result['result'],'stars':stars,'tma':stars*1000}
+
+@app.post('/telegram/webhook')
+async def telegram_webhook(request:Request):
+    if not TELEGRAM_WEBHOOK_SECRET: raise HTTPException(503,'Не задан TELEGRAM_WEBHOOK_SECRET')
+    if request.headers.get('X-Telegram-Bot-Api-Secret-Token','')!=TELEGRAM_WEBHOOK_SECRET: raise HTTPException(403,'Webhook secret mismatch')
+    update=await request.json()
+    if 'pre_checkout_query' in update:
+        q=update['pre_checkout_query']; payload=str(q.get('invoice_payload','')); parts=payload.split(':')
+        valid=False
+        if len(parts)==3 and parts[0]=='tmstars' and q.get('currency')=='XTR':
+            uid,nonce=parts[1],parts[2]; payer=str((q.get('from') or {}).get('id',''))
+            if uid==payer:
+                candidate=supabase_load_user(uid) or USERS.get(uid)
+                invoice=(candidate or {}).get('star_invoices',{}).get(nonce) if isinstance(candidate,dict) else None
+                valid=bool(invoice and invoice.get('status')=='created' and int(invoice.get('stars',0))==int(q.get('total_amount',-1)))
+        answer={'pre_checkout_query_id':q['id'],'ok':valid}
+        if not valid: answer['error_message']='Счёт недействителен или уже обработан. Создайте новый счёт.'
+        req=urllib.request.Request(f'https://api.telegram.org/bot{BOT_TOKEN}/answerPreCheckoutQuery',data=json.dumps(answer).encode(),headers={'Content-Type':'application/json'})
+        with urllib.request.urlopen(req,timeout=15) as r: r.read()
+        return {'ok':True}
+    msg=update.get('message') or update.get('edited_message') or {}
+    payment=msg.get('successful_payment')
+    if payment:
+        payload=str(payment.get('invoice_payload',''))
+        parts=payload.split(':')
+        if len(parts)!=3 or parts[0]!='tmstars' or payment.get('currency')!='XTR': return {'ok':True}
+        uid,nonce=parts[1],parts[2]
+        u=supabase_load_user(uid) or USERS.get(uid)
+        if not isinstance(u,dict): return {'ok':True}
+        USERS[uid]=u
+        u=user_defaults(uid,u.get('name','Игрок'),u.get('username',''))
+        invoice=u.setdefault('star_invoices',{}).get(nonce)
+        if not invoice or invoice.get('status')=='paid': return {'ok':True}
+        stars=int(invoice.get('stars',0))
+        if stars<=0 or int(payment.get('total_amount',0))!=stars: return {'ok':True}
+        charge=str(payment.get('telegram_payment_charge_id',''))
+        charges=u.setdefault('star_charge_ids',[])
+        if charge and charge not in charges:
+            amount=stars*1000; u['balance']=round(float(u.get('balance',0))+amount,8); u['earned']=float(u.get('earned',0))+amount
+            charges.append(charge); u['star_charge_ids']=charges[-100:]
+            invoice['status']='paid'; invoice['paid_at']=time.time(); log(u,f'⭐ Пополнение {stars} Stars: +{amount} TMA💎')
+            persist_current_user(u)
+    return {'ok':True}
+
+@app.get('/api/deposit/config')
+async def deposit_config(x_telegram_init_data:str=Header(default='')):
+    validate_init_data(x_telegram_init_data)
+    return {'stars_enabled':bool(BOT_TOKEN),'stars_rate':1000,'testnet_address':TON_TESTNET_DEPOSIT_ADDRESS,'testnet_enabled':bool(TON_TESTNET_DEPOSIT_ADDRESS)}
+
+@app.post('/api/deposit/testnet-request')
+async def testnet_deposit_request(body:Action,x_telegram_init_data:str=Header(default='')):
+    tg=validate_init_data(x_telegram_init_data); u=load_current_user(tg)
+    if not TON_TESTNET_DEPOSIT_ADDRESS: raise HTTPException(503,'На Render не задан TON_TESTNET_DEPOSIT_ADDRESS. Не отправляйте токены на Jetton Master.')
+    tx=str(body.data.get('tx_hash','')).strip()
+    amount=float(body.data.get('amount',0))
+    if len(tx)<20 or len(tx)>160 or not re.fullmatch(r'[A-Za-z0-9_\-:]+',tx): raise HTTPException(400,'Укажите корректный ID тестовой транзакции')
+    if not math.isfinite(amount) or amount<=0 or amount>100000: raise HTTPException(400,'Проверьте сумму Testnet')
+    reqs=u.setdefault('testnet_deposit_requests',[])
+    if any(x.get('tx_hash')==tx for x in reqs): raise HTTPException(400,'Эта транзакция уже отправлена на проверку')
+    reqs.append({'tx_hash':tx,'amount':amount,'status':'pending_review','created':time.time()}); reqs[:]=reqs[-20:]
+    log(u,f'💎 Заявка Testnet на проверку: {amount:g}')
+    persist_current_user(u)
+    return {'message':'Заявка отправлена на ручную проверку. Баланс будет изменён только после проверки транзакции.'}
+
 @app.get('/api/data')
 async def data(x_telegram_init_data:str=Header(default='')):
     tg = validate_init_data(x_telegram_init_data)
